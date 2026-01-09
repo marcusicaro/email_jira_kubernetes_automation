@@ -1,0 +1,24 @@
+# Environment
+.env
+*.pyc
+__pycache__/
+venv/
+env/
+
+# Google OAuth
+credentials.json
+token.json
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
