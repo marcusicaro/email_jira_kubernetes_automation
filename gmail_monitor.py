@@ -23,6 +23,7 @@ from utils import (
     acknowledge_jira_ticket,
     acknowledge_jira_url
 )
+from alert_tracker import AlertTracker
 
 # Configure logging
 logging.basicConfig(
@@ -42,6 +43,7 @@ class GmailMonitor:
         self.service = None
         self.processed_message_ids = set()
         self.last_check_time = None
+        self.tracker = AlertTracker()
         
     def authenticate(self) -> bool:
         """
@@ -201,7 +203,12 @@ class GmailMonitor:
         Returns:
             True if ticket was opened, False otherwise
         """
-        if msg_id in self.processed_message_ids:
+        # Check if already processed using tracker
+        if self.tracker.is_processed(msg_id):
+            if self.tracker.is_acknowledged(msg_id):
+                logger.debug(f"Message {msg_id} already processed and acknowledged")
+            else:
+                logger.debug(f"Message {msg_id} already processed but not acknowledged")
             return False
         
         message = self.get_message_details(msg_id)
@@ -223,19 +230,26 @@ class GmailMonitor:
         ticket_url = extract_jira_ticket_url(text)
         
         if ticket_url:
+            # Track the alert
+            self.tracker.add_alert(msg_id, parsed['subject'], ticket_url, acknowledged=False)
 
             logger.info(f"Opening Jira ticket: {ticket_url}")
             success = open_in_browser(ticket_url)
             
             # Try to acknowledge the ticket
+            acknowledged = False
             if success and settings.jira_acknowledge_enabled:
                 # Try URL-based acknowledgement first (handles alerts better)
-                acknowledge_jira_url(ticket_url)
+                acknowledged = acknowledge_jira_url(ticket_url)
+                if acknowledged:
+                    self.tracker.mark_acknowledged(msg_id)
             
             self.processed_message_ids.add(msg_id)
             return success
         else:
             logger.warning(f"Could not extract Jira ticket URL from message {msg_id}")
+            # Track even if no URL found, to avoid reprocessing
+            self.tracker.add_alert(msg_id, parsed['subject'], None, acknowledged=False)
             self.processed_message_ids.add(msg_id)
             return False
     

@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     jira_user_email: Optional[str] = None  # Your Jira email
     jira_api_token: Optional[str] = None   # Your Jira API token
     jira_acknowledge_enabled: bool = False  # Enable auto-acknowledge
-    jira_acknowledge_comment: str = "Ticket acknowledged automatically"
+    jira_acknowledge_comment: str = ""
     
     # Browser settings
     browser_type: str = "default"  # chrome, firefox, or default

@@ -5,3 +5,4 @@ venv/
 token.json
 credentials.json
 *.log
+alert_tracker.json

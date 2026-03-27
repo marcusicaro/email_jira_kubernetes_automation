@@ -63,9 +63,12 @@ def acknowledge_jira_ticket(ticket_key: str, comment: Optional[str] = None) -> b
         issue = jira_client.issue(ticket_key)
         logger.info(f"Found issue {ticket_key}: {issue.fields.summary}")
         
-        # Add the acknowledgement comment
-        jira_client.add_comment(ticket_key, comment)
-        logger.info(f"Successfully acknowledged ticket {ticket_key}")
+        # Add the acknowledgement comment only if comment is not empty
+        if comment and comment.strip():
+            jira_client.add_comment(ticket_key, comment)
+            logger.info(f"Successfully acknowledged ticket {ticket_key} with comment")
+        else:
+            logger.info(f"Successfully acknowledged ticket {ticket_key} (no comment)")
         return True
     except Exception as e:
         error_msg = str(e)
@@ -144,16 +147,37 @@ def acknowledge_ops_alert(alert_url: str) -> bool:
             if 'login' in driver.current_url.lower() or 'id.atlassian.com' in driver.current_url:
                 logger.warning("Redirected to login page - authentication required")
                 logger.info("Please log in manually in the opened browser window")
-                logger.info("The script will wait 30 seconds for you to log in...")
-                time.sleep(30)
+                logger.info("Waiting up to 5 minutes for you to log in...")
+                
+                # Wait up to 5 minutes for login
+                for i in range(30):  # 30 iterations of 10 seconds = 5 minutes
+                    time.sleep(10)
+                    if 'login' not in driver.current_url.lower() and 'id.atlassian.com' not in driver.current_url:
+                        logger.info("✅ Login detected! Continuing...")
+                        break
+                    logger.info(f"Still waiting for login... ({(i+1)*10} seconds elapsed)")
+                else:
+                    logger.error("Login timeout after 5 minutes - closing browser")
+                    driver.quit()
+                    return False
             
             # Try to find and click acknowledge button
-            # Step 1: Click the status dropdown button
+            # First check if already acknowledged
             try:
-                logger.info("Looking for status dropdown button...")
+                logger.info("Checking current alert status...")
                 status_button = WebDriverWait(driver, 10).until(
-                    EC.element_to_be_clickable((By.CSS_SELECTOR, '[data-testid="change-status-button"]'))
+                    EC.presence_of_element_located((By.CSS_SELECTOR, '[data-testid="change-status-button"]'))
                 )
+                current_status = status_button.text.strip()
+                logger.info(f"Current status: {current_status}")
+                
+                if current_status.lower() == "acknowledged":
+                    logger.info("✅ Alert is already acknowledged - skipping")
+                    driver.quit()
+                    return True
+                
+                # Step 1: Click the status dropdown button
+                logger.info("Status not acknowledged, attempting to acknowledge...")
                 driver.execute_script("arguments[0].scrollIntoView(true);", status_button)
                 time.sleep(0.5)
                 status_button.click()
@@ -177,8 +201,14 @@ def acknowledge_ops_alert(alert_url: str) -> bool:
             
             if not button_found:
                 logger.warning("Could not find acknowledge button")
-                logger.info("Leaving browser open for manual acknowledgement...")
-                time.sleep(5)  # Keep browser open for a bit
+                logger.info("Keeping browser open for 1 minute in case you need to acknowledge manually...")
+                
+                # Keep browser open for 1 minute, logging every 10 seconds
+                for i in range(6):  # 6 iterations of 10 seconds = 60 seconds
+                    time.sleep(10)
+                    logger.info(f"Still unable to acknowledge automatically... ({(i+1)*10} seconds elapsed, browser will close in {60-(i+1)*10} seconds)")
+                
+                logger.info("Closing browser after 1 minute")
             
             driver.quit()
             return button_found
