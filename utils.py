@@ -1,11 +1,69 @@
 """Shared utility functions for the Jira automation."""
+import os
 import re
+import subprocess
 import webbrowser
 import logging
 from typing import Optional
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+# Keywords that trigger opening a terminal instead of a browser
+QUEUE_KEYWORDS = ['clear', 'limpar', 'fila', 'queue']
+QUEUE_TERMINAL_PATH = '/path/to/deploy'
+
+
+def should_open_terminal(subject: str) -> bool:
+    """
+    Check if the email subject contains queue-related keywords.
+
+    Args:
+        subject: Email subject line
+
+    Returns:
+        True if any keyword is found in the subject
+    """
+    subject_lower = subject.lower()
+    return any(keyword in subject_lower for keyword in QUEUE_KEYWORDS)
+
+
+def open_terminal_in_folder(folder: str = QUEUE_TERMINAL_PATH) -> bool:
+    """
+    Open a new terminal window in the specified folder.
+
+    Args:
+        folder: Absolute path to open the terminal in
+
+    Returns:
+        True if successful, False otherwise
+    """
+    if not os.path.isdir(folder):
+        logger.error(f"Folder does not exist: {folder}")
+        return False
+
+    try:
+        # Try common Linux terminal emulators in order of preference
+        terminals = [
+            ['gnome-terminal', '--working-directory', folder],
+            ['xfce4-terminal', '--working-directory', folder],
+            ['konsole', '--workdir', folder],
+            ['xterm', '-e', f'cd {folder} && $SHELL'],
+        ]
+
+        for cmd in terminals:
+            try:
+                subprocess.Popen(cmd, start_new_session=True)
+                logger.info(f"Opened terminal in {folder} using {cmd[0]}")
+                return True
+            except FileNotFoundError:
+                continue
+
+        logger.error("No supported terminal emulator found")
+        return False
+    except Exception as e:
+        logger.error(f"Failed to open terminal in {folder}: {e}")
+        return False
 
 
 def get_jira_client():

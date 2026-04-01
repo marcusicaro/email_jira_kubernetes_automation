@@ -21,7 +21,9 @@ from utils import (
     open_in_browser,
     extract_ticket_key,
     acknowledge_jira_ticket,
-    acknowledge_jira_url
+    acknowledge_jira_url,
+    should_open_terminal,
+    open_terminal_in_folder
 )
 from alert_tracker import AlertTracker
 
@@ -225,7 +227,14 @@ class GmailMonitor:
         
         logger.info(f"Found Jira notification: {parsed['subject']}")
         
-        # Extract Jira ticket URL
+        # Check if this is a queue/clear notification that needs a terminal
+        if should_open_terminal(parsed['subject']):
+            logger.info(f"Queue-related keyword detected in: {parsed['subject']}")
+            terminal_opened = open_terminal_in_folder()
+            if terminal_opened:
+                logger.info("Opened terminal for queue processing")
+        
+        # Extract Jira ticket URL and run the full acknowledgement flow
         text = f"{parsed['subject']} {parsed['body']}"
         ticket_url = extract_jira_ticket_url(text)
         
@@ -238,7 +247,7 @@ class GmailMonitor:
             
             # Try to acknowledge the ticket
             acknowledged = False
-            if success and settings.jira_acknowledge_enabled:
+            if settings.jira_acknowledge_enabled:
                 # Try URL-based acknowledgement first (handles alerts better)
                 acknowledged = acknowledge_jira_url(ticket_url)
                 if acknowledged:
