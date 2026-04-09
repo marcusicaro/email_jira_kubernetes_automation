@@ -29,6 +29,41 @@ JIRA_FIELD_ORGANIZATIONS = 'customfield_10002'     # Organizations (list)
 # Path to ExampleCo cities mapping
 ExampleCo_CITIES_PATH = Path(__file__).parent / 'jbs-cities.json'
 
+# Path to queue-cleared log
+QUEUE_CLEARED_PATH = Path(__file__).parent / 'queue_cleared.json'
+
+
+def log_queue_cleared(ticket_key: str, city_slug: str) -> None:
+    """
+    Record that a queue was cleared for a given ticket.
+
+    Entries are stored in queue_cleared.json keyed by ticket key so you
+    can open the file and instantly see which tickets have been handled.
+
+    Args:
+        ticket_key: JIRA ticket key (e.g. MSP-760)
+        city_slug:  City that was cleared (e.g. pedra-preta)
+    """
+    from datetime import datetime
+
+    try:
+        data = {}
+        if QUEUE_CLEARED_PATH.exists():
+            with open(QUEUE_CLEARED_PATH, 'r') as f:
+                data = json.load(f)
+
+        data[ticket_key] = {
+            'city_slug': city_slug,
+            'cleared_at': datetime.now().isoformat(),
+        }
+
+        with open(QUEUE_CLEARED_PATH, 'w') as f:
+            json.dump(data, f, indent=2)
+
+        logger.info(f"Logged queue clear for {ticket_key} ({city_slug})")
+    except Exception as e:
+        logger.error(f"Failed to log queue clear for {ticket_key}: {e}")
+
 
 def should_open_terminal(subject: str) -> bool:
     """

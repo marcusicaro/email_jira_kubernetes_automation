@@ -23,6 +23,7 @@ from utils import (
     acknowledge_jira_ticket,
     acknowledge_jira_url,
     add_internal_note,
+    log_queue_cleared,
     should_open_terminal,
     open_terminal_in_folder,
     clear_redis_queue,
@@ -252,8 +253,9 @@ class GmailMonitor:
                 logger.info(f"Auto-clearing Redis queue for city: {city_slug}")
                 clear_redis_queue(city_slug)
 
-                # Add an internal note to the ticket
+                # Record that this ticket's queue was cleared
                 if ticket_key:
+                    log_queue_cleared(ticket_key, city_slug)
                     add_internal_note(ticket_key, "cleared the queue")
             else:
                 # Fallback: open a plain terminal so the user can do it manually
