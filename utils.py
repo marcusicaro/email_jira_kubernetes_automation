@@ -1,10 +1,16 @@
 """Shared utility functions for the Jira automation."""
 import os
 import re
+import json
+import shlex
 import subprocess
+import unicodedata
 import webbrowser
 import logging
-from typing import Optional
+import time
+import shutil
+from typing import Optional, Dict
+from pathlib import Path
 from config import settings
 
 logger = logging.getLogger(__name__)
@@ -12,6 +18,16 @@ logger = logging.getLogger(__name__)
 # Keywords that trigger opening a terminal instead of a browser
 QUEUE_KEYWORDS = ['clear', 'limpar', 'fila', 'queue']
 QUEUE_TERMINAL_PATH = '/path/to/deploy'
+REDIS_DEL_COMMAND = 'DEL queue:requests'
+
+# Jira custom field IDs for company information
+JIRA_FIELD_CUSTOMER_SITE = 'customfield_10222'    # Customer and Site (e.g. "ExampleCo Site Alpha")
+JIRA_FIELD_ORG_PARENT = 'customfield_10982'        # Organisation Parent (e.g. "ExampleCo")
+JIRA_FIELD_ORG_CHILD = 'customfield_10983'         # Organisation Child (e.g. "ExampleCo Site Alpha")
+JIRA_FIELD_ORGANIZATIONS = 'customfield_10002'     # Organizations (list)
+
+# Path to ExampleCo cities mapping
+ExampleCo_CITIES_PATH = Path(__file__).parent / 'jbs-cities.json'
 
 
 def should_open_terminal(subject: str) -> bool:
@@ -66,6 +82,256 @@ def open_terminal_in_folder(folder: str = QUEUE_TERMINAL_PATH) -> bool:
         return False
 
 
+def clear_redis_queue(city_slug: str, folder: str = QUEUE_TERMINAL_PATH) -> bool:
+    """
+    Automate the full queue-clearing procedure in two phases:
+
+    Phase 1 – Redis DEL
+        mhd open:redis → select proc1.<city_slug> host → DEL queue:requests
+
+    Phase 2 – Restart worker pod
+        mhd open:shell → select same host → kubectl delete pod -l app=worker
+
+    Both phases run inside a single tmux session so the user can watch
+    progress in the attached gnome-terminal.  A background helper script
+    drives the interaction via ``tmux send-keys`` / ``tmux capture-pane``.
+
+    Args:
+        city_slug: City identifier (e.g. 'nova-andradina') matching proc1.<slug>.example.lan
+        folder: Path to the deploy directory
+
+    Returns:
+        True if the process was launched successfully, False otherwise
+    """
+    if not city_slug:
+        logger.error("No city slug provided for Redis queue clearing")
+        return False
+
+    deploy_dir = os.path.join(folder, 'deploy')
+    if not os.path.isdir(deploy_dir):
+        logger.error(f"Deploy folder does not exist: {deploy_dir}")
+        return False
+
+    if not shutil.which('tmux'):
+        logger.error("tmux is not installed. Run: sudo apt install tmux")
+        return False
+
+    try:
+        session_name = f"redis-{city_slug}-{int(time.time()) % 100000}"
+        helper_path = f"/tmp/{session_name}-helper.sh"
+
+        # Build and write the helper script that will orchestrate both phases
+        helper_script = _build_redis_helper_script(session_name, city_slug, deploy_dir)
+        with open(helper_path, 'w') as f:
+            f.write(helper_script)
+        os.chmod(helper_path, 0o755)
+
+        # Create a detached tmux session running mhd open:redis (Phase 1)
+        inner_cmd = f'cd {shlex.quote(deploy_dir)} && mhd open:redis; exec bash'
+        subprocess.run(
+            ['tmux', 'new-session', '-d', '-s', session_name, inner_cmd],
+            check=True,
+        )
+        logger.info(f"Created tmux session '{session_name}' running mhd open:redis")
+
+        # Start the helper script in background to automate both phases
+        subprocess.Popen(
+            ['bash', helper_path],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+        # Open a visible terminal attached to the tmux session
+        subprocess.Popen(
+            ['gnome-terminal', '--', 'tmux', 'attach-session', '-t', session_name],
+            start_new_session=True,
+        )
+
+        logger.info(
+            f"Launched queue-clear automation for {city_slug}: "
+            f"Phase 1: DEL queue:requests  |  "
+            f"Phase 2: kubectl delete pod -l app=worker"
+        )
+        return True
+
+    except Exception as e:
+        logger.error(f"Failed to launch queue-clear automation for {city_slug}: {e}")
+        return False
+
+
+def _build_redis_helper_script(session_name: str, city_slug: str, deploy_dir: str) -> str:
+    """
+    Build a bash helper script that automates the full queue-clearing flow
+    using ``tmux send-keys`` and ``tmux capture-pane``.
+
+    Phase 1 (Redis DEL):
+        1. Wait for the host selection prompt in mhd open:redis
+        2. Type the city slug → Enter to select the host
+        3. Wait for a Redis CLI session
+        4. Send ``DEL queue:requests`` → Enter
+
+    Phase 2 (Restart worker pod):
+        5. After the DEL completes, type ``exit`` to leave redis-cli
+        6. Once back at a bash prompt, run ``mhd open:shell``
+        7. Wait for the host selection prompt again
+        8. Type the city slug → Enter
+        9. Wait for the root shell
+       10. Run ``KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl delete pod -l app=worker``
+
+    Args:
+        session_name: Name of the tmux session to target
+        city_slug: City slug to type into the host prompts
+        deploy_dir: Absolute path to the deploy/deploy directory
+
+    Returns:
+        Bash script content as a string
+    """
+    return f'''#!/bin/bash
+# Auto-generated tmux helper for queue clear + pod restart: {city_slug}
+# Session: {session_name}
+
+SESSION="{session_name}"
+CITY="{city_slug}"
+DEL_CMD="{REDIS_DEL_COMMAND}"
+DEPLOY_DIR="{deploy_dir}"
+
+log() {{ echo "[queue-helper] $(date +%H:%M:%S) $1"; }}
+
+# Helper: wait for a regex to appear in the tmux pane (up to $2 seconds)
+wait_for_pane() {{
+    local pattern="$1"
+    local timeout="${{2:-60}}"
+    for i in $(seq 1 "$timeout"); do
+        PANE=$(tmux capture-pane -t "$SESSION" -p 2>/dev/null)
+        if echo "$PANE" | grep -qiE "$pattern"; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}}
+
+# Helper: type text one character at a time so the prompts autocomplete
+#         has time to process each keystroke and update suggestions.
+type_slowly() {{
+    local text="$1"
+    local delay="${{2:-0.15}}"
+    for (( i=0; i<${{#text}}; i++ )); do
+        local char="${{text:$i:1}}"
+        tmux send-keys -t "$SESSION" -l "$char"
+        sleep "$delay"
+    done
+}}
+
+# ===================================================================
+#  PHASE 1: mhd open:redis → DEL queue:requests
+# ===================================================================
+log "=== PHASE 1: Redis DEL ==="
+
+# 1a. Wait for the host selection prompt (up to 60 s)
+log "Waiting for host selection prompt..."
+if ! wait_for_pane "host" 60; then
+    log "ERROR: Timed out waiting for host prompt."
+    exit 1
+fi
+log "Host prompt detected."
+sleep 2
+
+# 1b. Type the host name character-by-character so the autocomplete
+#     can filter properly and highlight the matching suggestion.
+#     The prompts autocomplete uses startsWith matching, so we need
+#     the full "proc1.<city>" prefix to match entries like
+#     "proc1.pedra-preta.example.lan".
+log "Typing host: proc1.$CITY"
+type_slowly "proc1.$CITY"
+sleep 2
+
+# 1c. Press Enter to select the highlighted suggestion
+log "Selecting host..."
+tmux send-keys -t "$SESSION" Enter
+sleep 2
+
+# 1d. Wait for a Redis CLI session (up to 120 s)
+#     The actual prompt looks like:
+#     redis-node-0.redis-headless.default.svc.cluster.local:6379>
+#     We match on ":6379>" to avoid false-matching log lines that
+#     contain "redis" (e.g. "Found Redis Sentinel pod: redis-node-0").
+log "Waiting for Redis connection..."
+if ! wait_for_pane ":6379>" 120; then
+    log "WARNING: Timed out waiting for Redis prompt (120 s). Sending DEL anyway..."
+fi
+sleep 2
+
+# 1e. Send the DEL command
+log "Running: $DEL_CMD"
+tmux send-keys -t "$SESSION" "$DEL_CMD" Enter
+sleep 3
+
+log "Phase 1 complete – DEL command sent."
+
+# ===================================================================
+#  PHASE 2: mhd open:shell → kubectl delete pod -l app=worker
+# ===================================================================
+log ""
+log "=== PHASE 2: Restart worker pod ==="
+
+# 2a. Exit the Redis CLI session
+log "Exiting Redis CLI..."
+tmux send-keys -t "$SESSION" "exit" Enter
+sleep 3
+
+# 2b. Wait for a bash prompt (the mhd open:redis process has finished)
+log "Waiting for bash prompt..."
+if ! wait_for_pane "\\$" 30; then
+    log "WARNING: Could not detect bash prompt, proceeding anyway..."
+fi
+sleep 1
+
+# 2c. Launch mhd open:shell from the deploy directory
+log "Starting mhd open:shell..."
+tmux send-keys -t "$SESSION" "cd $DEPLOY_DIR && mhd open:shell" Enter
+
+# 2d. Wait for the host selection prompt (up to 60 s)
+log "Waiting for shell host selection prompt..."
+if ! wait_for_pane "host|instance" 60; then
+    log "ERROR: Timed out waiting for shell host prompt."
+    exit 1
+fi
+log "Shell host prompt detected."
+sleep 2
+
+# 2e. Type the host prefix character-by-character for the autocomplete
+log "Typing host: proc1.$CITY"
+type_slowly "proc1.$CITY"
+sleep 2
+
+log "Selecting host..."
+tmux send-keys -t "$SESSION" Enter
+sleep 2
+
+# 2f. Wait for the root shell (up to 60 s)
+#     SSM sessions typically show "Starting session" or a root prompt
+log "Waiting for root shell..."
+if ! wait_for_pane "starting session|root@|#" 60; then
+    log "WARNING: Could not detect root shell, proceeding anyway..."
+fi
+sleep 3
+
+# 2g. Delete the worker pod using a label selector
+KUBECTL_CMD="KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl delete pod -l app=worker"
+log "Running: $KUBECTL_CMD"
+tmux send-keys -t "$SESSION" "$KUBECTL_CMD" Enter
+
+log "Phase 2 complete – worker pod restart triggered."
+log ""
+log "=== ALL DONE for $CITY ==="
+
+# Clean up this helper script
+rm -f "$0"
+'''
+
+
 def get_jira_client():
     """
     Get authenticated JIRA client instance.
@@ -92,6 +358,129 @@ def get_jira_client():
     except Exception as e:
         logger.error(f"Failed to authenticate with JIRA: {e}")
         return None
+
+
+def get_ticket_company(ticket_key: str) -> Optional[Dict[str, str]]:
+    """
+    Fetch the associated company from a Jira ticket.
+    
+    Extracts company info from the Customer and Site, Organisation Parent,
+    and Organisation Child fields.
+    
+    Args:
+        ticket_key: JIRA ticket key (e.g., MSP-731)
+        
+    Returns:
+        Dict with company info or None if not found.
+        Example: {'customer_site': 'ExampleCo Site Alpha', 'org_parent': 'ExampleCo',
+                  'org_child': 'ExampleCo Site Alpha', 'city_slug': 'nova-andradina'}
+    """
+    jira_client = get_jira_client()
+    if not jira_client:
+        return None
+    
+    try:
+        issue = jira_client.issue(ticket_key)
+        fields = issue.raw.get('fields', {})
+        
+        result = {}
+        
+        # Customer and Site (customfield_10222) - direct value
+        customer_site = fields.get(JIRA_FIELD_CUSTOMER_SITE)
+        if customer_site and isinstance(customer_site, dict):
+            result['customer_site'] = customer_site.get('value', '')
+        
+        # Organisation Parent (customfield_10982) - direct value
+        org_parent = fields.get(JIRA_FIELD_ORG_PARENT)
+        if org_parent and isinstance(org_parent, dict):
+            result['org_parent'] = org_parent.get('value', '')
+        
+        # Organisation Child (customfield_10983) - direct value
+        org_child = fields.get(JIRA_FIELD_ORG_CHILD)
+        if org_child and isinstance(org_child, dict):
+            result['org_child'] = org_child.get('value', '')
+        
+        # Organizations (customfield_10002) - list of orgs
+        orgs = fields.get(JIRA_FIELD_ORGANIZATIONS)
+        if orgs and isinstance(orgs, list) and len(orgs) > 0:
+            result['organization'] = orgs[0].get('name', '')
+        
+        if not result:
+            logger.warning(f"No company fields found on ticket {ticket_key}")
+            return None
+        
+        # Try to derive city slug from the company name
+        city_slug = _derive_city_slug(result.get('customer_site') or result.get('org_child') or result.get('organization', ''))
+        if city_slug:
+            result['city_slug'] = city_slug
+        
+        logger.info(f"Company info for {ticket_key}: {result}")
+        return result
+        
+    except Exception as e:
+        logger.error(f"Failed to fetch company info for {ticket_key}: {e}")
+        return None
+
+
+def _derive_city_slug(company_name: str) -> Optional[str]:
+    """
+    Derive a city slug from a company/site name by matching against jbs-cities.json.
+    
+    Args:
+        company_name: The company or site name (e.g. "ExampleCo Site Alpha")
+        
+    Returns:
+        Matching city slug (e.g. "nova-andradina") or None
+    """
+    if not company_name:
+        return None
+    
+    try:
+        with open(ExampleCo_CITIES_PATH, 'r') as f:
+            cities = json.load(f)
+    except Exception as e:
+        logger.warning(f"Could not load ExampleCo cities file: {e}")
+        return None
+    
+    # Normalize the company name for comparison (strip accents like á → a)
+    name_normalized = unicodedata.normalize('NFD', company_name.lower())
+    name_normalized = ''.join(c for c in name_normalized if unicodedata.category(c) != 'Mn')
+    
+    for city_slug in cities:
+        # Convert slug to readable form: "nova-andradina" -> "nova andradina"
+        city_readable = city_slug.replace('-', ' ')
+        if city_readable in name_normalized:
+            logger.info(f"Matched city slug '{city_slug}' from company name '{company_name}'")
+            return city_slug
+    
+    logger.debug(f"No city slug match for company name: {company_name}")
+    return None
+
+
+def add_internal_note(ticket_key: str, note: str) -> bool:
+    """
+    Add an internal note to a Jira Service Management ticket.
+
+    Internal notes are only visible to agents, not to the customer.
+
+    Args:
+        ticket_key: JIRA ticket key (e.g., MSP-759)
+        note: Text of the internal note
+
+    Returns:
+        True if successful, False otherwise
+    """
+    jira_client = get_jira_client()
+    if not jira_client:
+        return False
+
+    try:
+        jira_client.add_comment(ticket_key, note, is_internal=True)
+        logger.info(f"Added internal note to {ticket_key}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to add internal note to {ticket_key}: {e}")
+        return False
 
 
 def acknowledge_jira_ticket(ticket_key: str, comment: Optional[str] = None) -> bool:

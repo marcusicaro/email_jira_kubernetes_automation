@@ -22,8 +22,11 @@ from utils import (
     extract_ticket_key,
     acknowledge_jira_ticket,
     acknowledge_jira_url,
+    add_internal_note,
     should_open_terminal,
-    open_terminal_in_folder
+    open_terminal_in_folder,
+    clear_redis_queue,
+    get_ticket_company
 )
 from alert_tracker import AlertTracker
 
@@ -228,11 +231,36 @@ class GmailMonitor:
         logger.info(f"Found Jira notification: {parsed['subject']}")
         
         # Check if this is a queue/clear notification that needs a terminal
-        if should_open_terminal(parsed['subject']):
+        is_queue_alert = should_open_terminal(parsed['subject'])
+        if is_queue_alert:
             logger.info(f"Queue-related keyword detected in: {parsed['subject']}")
-            terminal_opened = open_terminal_in_folder()
-            if terminal_opened:
-                logger.info("Opened terminal for queue processing")
+            
+            # Fetch the associated company to determine which pod to connect to
+            ticket_key = extract_ticket_key(parsed['subject'])
+            city_slug = None
+            if ticket_key:
+                company_info = get_ticket_company(ticket_key)
+                if company_info:
+                    logger.info(f"Associated company for {ticket_key}: "
+                                f"{company_info.get('customer_site', 'unknown')}")
+                    city_slug = company_info.get('city_slug')
+                else:
+                    logger.warning(f"Could not fetch company info for {ticket_key}")
+            
+            if city_slug:
+                # Auto-connect to the correct Redis pod and clear the queue
+                logger.info(f"Auto-clearing Redis queue for city: {city_slug}")
+                clear_redis_queue(city_slug)
+
+                # Add an internal note to the ticket
+                if ticket_key:
+                    add_internal_note(ticket_key, "cleared the queue")
+            else:
+                # Fallback: open a plain terminal so the user can do it manually
+                logger.warning("No city slug found, opening terminal for manual processing")
+                terminal_opened = open_terminal_in_folder()
+                if terminal_opened:
+                    logger.info("Opened terminal for manual queue processing")
         
         # Extract Jira ticket URL and run the full acknowledgement flow
         text = f"{parsed['subject']} {parsed['body']}"
