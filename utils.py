@@ -32,6 +32,9 @@ ExampleCo_CITIES_PATH = Path(__file__).parent / 'jbs-cities.json'
 # Path to queue-cleared log
 QUEUE_CLEARED_PATH = Path(__file__).parent / 'queue_cleared.json'
 
+# Directory for helper script logs
+HELPER_LOG_DIR = Path('/tmp')
+
 
 def log_queue_cleared(ticket_key: str, city_slug: str) -> None:
     """
@@ -161,21 +164,28 @@ def clear_redis_queue(city_slug: str, folder: str = QUEUE_TERMINAL_PATH) -> bool
             f.write(helper_script)
         os.chmod(helper_path, 0o755)
 
-        # Create a detached tmux session running mhd open:redis (Phase 1)
-        inner_cmd = f'cd {shlex.quote(deploy_dir)} && mhd open:redis; exec bash'
+        # Create a detached tmux session with a plain bash shell.
+        # The helper script will send 'mhd open:redis' as its first command.
+        # This ensures the session survives even if mhd exits unexpectedly.
         subprocess.run(
-            ['tmux', 'new-session', '-d', '-s', session_name, inner_cmd],
+            ['tmux', 'new-session', '-d', '-s', session_name,
+             'bash', '--norc', '-c',
+             f'cd {shlex.quote(deploy_dir)} && exec bash'],
             check=True,
         )
         logger.info(f"Created tmux session '{session_name}' running mhd open:redis")
 
         # Start the helper script in background to automate both phases
+        # Log output to a file so we can debug failures
+        helper_log = f"/tmp/{session_name}-helper.log"
+        helper_log_fh = open(helper_log, 'w')
         subprocess.Popen(
             ['bash', helper_path],
             start_new_session=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=helper_log_fh,
+            stderr=helper_log_fh,
         )
+        logger.info(f"Helper log: {helper_log}")
 
         # Open a visible terminal attached to the tmux session
         subprocess.Popen(
@@ -238,6 +248,10 @@ wait_for_pane() {{
     local pattern="$1"
     local timeout="${{2:-60}}"
     for i in $(seq 1 "$timeout"); do
+        if ! tmux has-session -t "$SESSION" 2>/dev/null; then
+            log "ERROR: tmux session '$SESSION' no longer exists!"
+            return 1
+        fi
         PANE=$(tmux capture-pane -t "$SESSION" -p 2>/dev/null)
         if echo "$PANE" | grep -qiE "$pattern"; then
             return 0
@@ -263,6 +277,10 @@ type_slowly() {{
 #  PHASE 1: mhd open:redis → DEL queue:requests
 # ===================================================================
 log "=== PHASE 1: Redis DEL ==="
+
+# 1-pre. Launch mhd open:redis inside the tmux session
+log "Starting mhd open:redis..."
+tmux send-keys -t "$SESSION" "mhd open:redis" Enter
 
 # 1a. Wait for the host selection prompt (up to 60 s)
 log "Waiting for host selection prompt..."
@@ -311,17 +329,27 @@ log "Phase 1 complete – DEL command sent."
 log ""
 log "=== PHASE 2: Restart worker pod ==="
 
-# 2a. Exit the Redis CLI session
+# 2a. Exit the Redis CLI → SSM session → gulp task.
+#     Send "exit" to leave redis-cli.  The SSM session and gulp task
+#     will unwind on their own, returning us to the bash shell.
 log "Exiting Redis CLI..."
 tmux send-keys -t "$SESSION" "exit" Enter
-sleep 3
 
-# 2b. Wait for a bash prompt (the mhd open:redis process has finished)
-log "Waiting for bash prompt..."
-if ! wait_for_pane "\\$" 30; then
-    log "WARNING: Could not detect bash prompt, proceeding anyway..."
+# 2b. Wait for the SSM session to close and gulp to finish.
+#     Look for the gulp "Finished" line or a bash prompt ($),
+#     which signals we're back in the shell.
+log "Waiting for gulp/SSM teardown and bash prompt..."
+if ! wait_for_pane "Finished|user@|\\$\\s*$" 60; then
+    log "WARNING: Could not detect bash prompt after redis exit."
+    # Check if the session is still alive
+    if ! tmux has-session -t "$SESSION" 2>/dev/null; then
+        log "ERROR: tmux session died during redis exit. Aborting Phase 2."
+        rm -f "$0"
+        exit 1
+    fi
+    log "Session still alive, proceeding..."
 fi
-sleep 1
+sleep 2
 
 # 2c. Launch mhd open:shell from the deploy directory
 log "Starting mhd open:shell..."
