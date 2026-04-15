@@ -312,8 +312,12 @@ sleep 2
 #     contain "redis" (e.g. "Found Redis Sentinel pod: redis-node-0").
 log "Waiting for Redis connection..."
 if ! wait_for_pane ":6379>" 120; then
-    log "WARNING: Timed out waiting for Redis prompt (120 s). Sending DEL anyway..."
+    log "ERROR: Timed out waiting for Redis prompt (120 s). Redis CLI never connected."
+    log "ERROR: Aborting Phase 1 – DEL was NOT sent."
+    rm -f "$0"
+    exit 1
 fi
+log "Redis prompt detected."
 sleep 2
 
 # 1e. Send the DEL command
@@ -321,7 +325,22 @@ log "Running: $DEL_CMD"
 tmux send-keys -t "$SESSION" "$DEL_CMD" Enter
 sleep 3
 
-log "Phase 1 complete – DEL command sent."
+# 1f. Verify the DEL response by capturing the tmux pane.
+#     Redis replies with "(integer) 1" if the key existed and was
+#     deleted, or "(integer) 0" if the key did not exist.
+log "Verifying DEL response..."
+DEL_OUTPUT=$(tmux capture-pane -t "$SESSION" -p 2>/dev/null)
+if echo "$DEL_OUTPUT" | grep -q "(integer) 1"; then
+    log "✅ DEL confirmed: (integer) 1 – queue key deleted successfully."
+elif echo "$DEL_OUTPUT" | grep -q "(integer) 0"; then
+    log "⚠️ DEL confirmed: (integer) 0 – key did not exist (queue was already empty)."
+else
+    log "❌ DEL UNCONFIRMED – expected '(integer)' response but not found in pane output."
+    log "Pane contents (last 10 lines):"
+    echo "$DEL_OUTPUT" | tail -10 | while IFS= read -r line; do log "  $line"; done
+fi
+
+log "Phase 1 complete."
 
 # ===================================================================
 #  PHASE 2: mhd open:shell → kubectl delete pod -l app=worker
@@ -421,6 +440,33 @@ def get_jira_client():
     except Exception as e:
         logger.error(f"Failed to authenticate with JIRA: {e}")
         return None
+
+
+CLOSED_STATUSES = frozenset({
+    'closed', 'resolved', 'done', 'canceled', 'cancelled', 'declined',
+})
+
+
+def is_ticket_closed(ticket_key: str) -> bool:
+    """
+    Check whether a Jira ticket's status is closed (or equivalent).
+
+    Returns True if the ticket status matches any of CLOSED_STATUSES,
+    False otherwise (including on errors – safer to attempt the work).
+    """
+    jira_client = get_jira_client()
+    if not jira_client:
+        return False
+
+    try:
+        issue = jira_client.issue(ticket_key, fields='status')
+        status_name = issue.fields.status.name
+        is_closed = status_name.lower() in CLOSED_STATUSES
+        logger.info(f"Ticket {ticket_key} status: '{status_name}' → closed={is_closed}")
+        return is_closed
+    except Exception as e:
+        logger.error(f"Failed to check status for {ticket_key}: {e}")
+        return False
 
 
 def get_ticket_company(ticket_key: str) -> Optional[Dict[str, str]]:

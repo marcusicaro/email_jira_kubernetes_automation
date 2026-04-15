@@ -23,6 +23,7 @@ from utils import (
     acknowledge_jira_ticket,
     acknowledge_jira_url,
     add_internal_note,
+    is_ticket_closed,
     log_queue_cleared,
     should_open_terminal,
     open_terminal_in_folder,
@@ -238,6 +239,12 @@ class GmailMonitor:
             
             # Fetch the associated company to determine which pod to connect to
             ticket_key = extract_ticket_key(parsed['subject'])
+
+            # Skip everything if the ticket is already closed
+            if ticket_key and is_ticket_closed(ticket_key):
+                logger.info(f"Ticket {ticket_key} is already closed – skipping queue clearing")
+                self.processed_message_ids.add(msg_id)
+                return False
             city_slug = None
             if ticket_key:
                 company_info = get_ticket_company(ticket_key)
