@@ -232,6 +232,8 @@ class GmailMonitor:
         
         logger.info(f"Found Jira notification: {parsed['subject']}")
         
+        queue_clear_status = None
+
         # Check if this is a queue/clear notification that needs a terminal
         is_queue_alert = should_open_terminal(parsed['subject'])
         if is_queue_alert:
@@ -243,33 +245,87 @@ class GmailMonitor:
             # Skip everything if the ticket is already closed
             if ticket_key and is_ticket_closed(ticket_key):
                 logger.info(f"Ticket {ticket_key} is already closed – skipping queue clearing")
+                queue_clear_status = 'skipped_ticket_closed'
+                text = f"{parsed['subject']} {parsed['body']}"
+                ticket_url = extract_jira_ticket_url(text)
+                self.tracker.add_alert(
+                    msg_id,
+                    parsed['subject'],
+                    ticket_url,
+                    acknowledged=False,
+                    queue_clear_status=queue_clear_status,
+                )
                 self.processed_message_ids.add(msg_id)
                 return False
             city_slug = None
             if ticket_key:
                 company_info = get_ticket_company(ticket_key)
                 if company_info:
-                    logger.info(f"Associated company for {ticket_key}: "
-                                f"{company_info.get('customer_site', 'unknown')}")
+                    display_name = (
+                        company_info.get('customer_site')
+                        or company_info.get('org_child')
+                        or company_info.get('organization')
+                        or 'unknown'
+                    )
+                    logger.info(f"Associated company for {ticket_key}: {display_name}")
                     city_slug = company_info.get('city_slug')
                 else:
                     logger.warning(f"Could not fetch company info for {ticket_key}")
             
             if city_slug:
-                # Auto-connect to the correct Redis pod and clear the queue
+                # Auto-connect to the correct Redis pod and clear the queue.
+                # The helper runs asynchronously; once it reports DEL_RESULT
+                # we persist the integer-0-vs-1 outcome to both stores.
                 logger.info(f"Auto-clearing Redis queue for city: {city_slug}")
-                clear_redis_queue(city_slug)
+
+                def _on_del_result(result: str, _msg_id=msg_id,
+                                   _ticket_key=ticket_key, _city_slug=city_slug):
+                    self.tracker.set_queue_del_result(_msg_id, result)
+                    if _ticket_key and result in ('key_deleted', 'already_empty'):
+                        log_queue_cleared(_ticket_key, _city_slug, del_result=result)
+
+                queue_launched = clear_redis_queue(
+                    city_slug,
+                    ticket_key=ticket_key,
+                    on_del_result=_on_del_result,
+                )
+                queue_clear_status = 'launched' if queue_launched else 'launch_failed'
 
                 # Record that this ticket's queue was cleared
-                if ticket_key:
+                if ticket_key and queue_launched:
                     log_queue_cleared(ticket_key, city_slug)
                     add_internal_note(ticket_key, "cleared the queue")
+
+                # Successful auto-clear: skip opening the browser (terminal is
+                # already open and the internal note + 'fila limpa' comment
+                # cover the Jira side), but still acknowledge the alert so it
+                # doesn't keep paging.
+                if queue_launched:
+                    text = f"{parsed['subject']} {parsed['body']}"
+                    ticket_url = extract_jira_ticket_url(text)
+                    self.tracker.add_alert(
+                        msg_id,
+                        parsed['subject'],
+                        ticket_url,
+                        acknowledged=False,
+                        queue_clear_status=queue_clear_status,
+                    )
+
+                    if ticket_url and settings.jira_acknowledge_enabled:
+                        if acknowledge_jira_url(ticket_url):
+                            self.tracker.mark_acknowledged(msg_id)
+
+                    self.processed_message_ids.add(msg_id)
+                    return True
             else:
                 # Fallback: open a plain terminal so the user can do it manually
                 logger.warning("No city slug found, opening terminal for manual processing")
                 terminal_opened = open_terminal_in_folder()
                 if terminal_opened:
                     logger.info("Opened terminal for manual queue processing")
+                    queue_clear_status = 'manual_terminal_opened'
+                else:
+                    queue_clear_status = 'manual_terminal_failed'
         
         # Extract Jira ticket URL and run the full acknowledgement flow
         text = f"{parsed['subject']} {parsed['body']}"
@@ -277,7 +333,13 @@ class GmailMonitor:
         
         if ticket_url:
             # Track the alert
-            self.tracker.add_alert(msg_id, parsed['subject'], ticket_url, acknowledged=False)
+            self.tracker.add_alert(
+                msg_id,
+                parsed['subject'],
+                ticket_url,
+                acknowledged=False,
+                queue_clear_status=queue_clear_status,
+            )
 
             logger.info(f"Opening Jira ticket: {ticket_url}")
             success = open_in_browser(ticket_url)
@@ -295,7 +357,13 @@ class GmailMonitor:
         else:
             logger.warning(f"Could not extract Jira ticket URL from message {msg_id}")
             # Track even if no URL found, to avoid reprocessing
-            self.tracker.add_alert(msg_id, parsed['subject'], None, acknowledged=False)
+            self.tracker.add_alert(
+                msg_id,
+                parsed['subject'],
+                None,
+                acknowledged=False,
+                queue_clear_status=queue_clear_status,
+            )
             self.processed_message_ids.add(msg_id)
             return False
     

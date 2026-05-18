@@ -63,8 +63,14 @@ class AlertTracker:
             return False
         return self.data[email_id].get('acknowledged', False)
     
-    def add_alert(self, email_id: str, subject: str, url: Optional[str] = None, 
-                  acknowledged: bool = False):
+    def add_alert(
+        self,
+        email_id: str,
+        subject: str,
+        url: Optional[str] = None,
+        acknowledged: bool = False,
+        queue_clear_status: Optional[str] = None,
+    ):
         """
         Add or update an alert in the tracker.
         
@@ -73,6 +79,9 @@ class AlertTracker:
             subject: Email subject
             url: Alert/ticket URL
             acknowledged: Whether the alert has been acknowledged
+            queue_clear_status: Queue clear result for queue-related alerts only.
+                Examples: launched, launch_failed, manual_terminal_opened,
+                manual_terminal_failed, skipped_ticket_closed
         """
         now = datetime.now().isoformat()
         
@@ -84,6 +93,9 @@ class AlertTracker:
             if acknowledged:
                 self.data[email_id]['acknowledged'] = True
                 self.data[email_id]['acknowledged_at'] = now
+            if queue_clear_status is not None:
+                self.data[email_id]['queue_clear_status'] = queue_clear_status
+                self.data[email_id]['queue_clear_updated_at'] = now
         else:
             # Create new entry
             self.data[email_id] = {
@@ -95,10 +107,50 @@ class AlertTracker:
             }
             if acknowledged:
                 self.data[email_id]['acknowledged_at'] = now
+            if queue_clear_status is not None:
+                self.data[email_id]['queue_clear_status'] = queue_clear_status
+                self.data[email_id]['queue_clear_updated_at'] = now
         
         self._save()
-        logger.info(f"Tracked alert: {email_id[:20]}... (acknowledged: {acknowledged})")
+        if queue_clear_status is not None:
+            logger.info(
+                f"Tracked alert: {email_id[:20]}... "
+                f"(acknowledged: {acknowledged}, queue_clear_status: {queue_clear_status})"
+            )
+        else:
+            logger.info(f"Tracked alert: {email_id[:20]}... (acknowledged: {acknowledged})")
     
+    def set_queue_del_result(self, email_id: str, del_result: str) -> bool:
+        """
+        Record the Redis DEL outcome reported by the queue-clear helper.
+
+        Args:
+            email_id: Email message ID
+            del_result: One of 'key_deleted' (integer 1 – queue had items),
+                'already_empty' (integer 0 – key did not exist),
+                'unconfirmed' (DEL response could not be parsed),
+                'phase1_aborted' (helper aborted before DEL),
+                'timeout' (watcher timed out without a result).
+
+        Returns:
+            True if recorded, False if the email_id is unknown.
+        """
+        if email_id not in self.data:
+            logger.warning(
+                f"Cannot record queue_del_result for unknown email: {email_id}"
+            )
+            return False
+
+        now = datetime.now().isoformat()
+        self.data[email_id]['queue_del_result'] = del_result
+        self.data[email_id]['queue_del_result_at'] = now
+        self.data[email_id]['last_updated'] = now
+        self._save()
+        logger.info(
+            f"Recorded queue_del_result for {email_id[:20]}...: {del_result}"
+        )
+        return True
+
     def mark_acknowledged(self, email_id: str) -> bool:
         """
         Mark an alert as acknowledged.

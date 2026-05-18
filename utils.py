@@ -9,7 +9,8 @@ import webbrowser
 import logging
 import time
 import shutil
-from typing import Optional, Dict
+import threading
+from typing import Optional, Dict, Callable
 from pathlib import Path
 from config import settings
 
@@ -36,7 +37,11 @@ QUEUE_CLEARED_PATH = Path(__file__).parent / 'queue_cleared.json'
 HELPER_LOG_DIR = Path('/tmp')
 
 
-def log_queue_cleared(ticket_key: str, city_slug: str) -> None:
+def log_queue_cleared(
+    ticket_key: str,
+    city_slug: str,
+    del_result: Optional[str] = None,
+) -> None:
     """
     Record that a queue was cleared for a given ticket.
 
@@ -46,6 +51,13 @@ def log_queue_cleared(ticket_key: str, city_slug: str) -> None:
     Args:
         ticket_key: JIRA ticket key (e.g. MSP-760)
         city_slug:  City that was cleared (e.g. pedra-preta)
+        del_result: Optional Redis DEL outcome. One of:
+            'key_deleted'   – '(integer) 1' (queue had items, key removed)
+            'already_empty' – '(integer) 0' (key did not exist)
+            'unconfirmed'   – DEL response could not be parsed
+            None            – call site has no result yet (initial launch)
+            When provided, the existing entry's del_result is overwritten,
+            allowing a follow-up update once the helper confirms.
     """
     from datetime import datetime
 
@@ -55,15 +67,25 @@ def log_queue_cleared(ticket_key: str, city_slug: str) -> None:
             with open(QUEUE_CLEARED_PATH, 'r') as f:
                 data = json.load(f)
 
-        data[ticket_key] = {
+        existing = data.get(ticket_key, {})
+        entry = {
             'city_slug': city_slug,
-            'cleared_at': datetime.now().isoformat(),
+            'cleared_at': existing.get('cleared_at') or datetime.now().isoformat(),
         }
+        if del_result is not None:
+            entry['del_result'] = del_result
+            entry['del_result_at'] = datetime.now().isoformat()
+        elif 'del_result' in existing:
+            entry['del_result'] = existing['del_result']
+            entry['del_result_at'] = existing.get('del_result_at')
+
+        data[ticket_key] = entry
 
         with open(QUEUE_CLEARED_PATH, 'w') as f:
             json.dump(data, f, indent=2)
 
-        logger.info(f"Logged queue clear for {ticket_key} ({city_slug})")
+        suffix = f" [{del_result}]" if del_result else ""
+        logger.info(f"Logged queue clear for {ticket_key} ({city_slug}){suffix}")
     except Exception as e:
         logger.error(f"Failed to log queue clear for {ticket_key}: {e}")
 
@@ -120,7 +142,12 @@ def open_terminal_in_folder(folder: str = QUEUE_TERMINAL_PATH) -> bool:
         return False
 
 
-def clear_redis_queue(city_slug: str, folder: str = QUEUE_TERMINAL_PATH) -> bool:
+def clear_redis_queue(
+    city_slug: str,
+    ticket_key: Optional[str] = None,
+    folder: str = QUEUE_TERMINAL_PATH,
+    on_del_result: Optional[Callable[[str], None]] = None,
+) -> bool:
     """
     Automate the full queue-clearing procedure in two phases:
 
@@ -187,17 +214,32 @@ def clear_redis_queue(city_slug: str, folder: str = QUEUE_TERMINAL_PATH) -> bool
         )
         logger.info(f"Helper log: {helper_log}")
 
-        # Open a visible terminal attached to the tmux session
-        subprocess.Popen(
+        # Open a visible terminal attached to the tmux session.
+        # Pass the current environment so DISPLAY is available (required by gnome-terminal).
+        env = os.environ.copy()
+        if 'DISPLAY' not in env:
+            env['DISPLAY'] = ':0'
+        term_proc = subprocess.Popen(
             ['gnome-terminal', '--', 'tmux', 'attach-session', '-t', session_name],
-            start_new_session=True,
+            env=env,
+            stderr=subprocess.PIPE,
         )
+        # gnome-terminal daemonizes immediately (rc=0 is normal); give it a moment to connect
+        time.sleep(0.5)
 
         logger.info(
             f"Launched queue-clear automation for {city_slug}: "
             f"Phase 1: DEL queue:requests  |  "
             f"Phase 2: kubectl delete pod -l app=worker"
         )
+
+        if ticket_key or on_del_result:
+            threading.Thread(
+                target=_post_fila_limpa_on_confirmation,
+                args=(helper_log, ticket_key, on_del_result),
+                daemon=True,
+            ).start()
+
         return True
 
     except Exception as e:
@@ -332,10 +374,13 @@ log "Verifying DEL response..."
 DEL_OUTPUT=$(tmux capture-pane -t "$SESSION" -p 2>/dev/null)
 if echo "$DEL_OUTPUT" | grep -q "(integer) 1"; then
     log "✅ DEL confirmed: (integer) 1 – queue key deleted successfully."
+    log "DEL_RESULT=key_deleted"
 elif echo "$DEL_OUTPUT" | grep -q "(integer) 0"; then
     log "⚠️ DEL confirmed: (integer) 0 – key did not exist (queue was already empty)."
+    log "DEL_RESULT=already_empty"
 else
     log "❌ DEL UNCONFIRMED – expected '(integer)' response but not found in pane output."
+    log "DEL_RESULT=unconfirmed"
     log "Pane contents (last 10 lines):"
     echo "$DEL_OUTPUT" | tail -10 | while IFS= read -r line; do log "  $line"; done
 fi
@@ -411,6 +456,9 @@ log "=== ALL DONE for $CITY ==="
 
 # Clean up this helper script
 rm -f "$0"
+
+# Keep the tmux session alive so the attached terminal stays open
+tmux send-keys -t "$SESSION" "echo ''; echo '✅ Queue clear complete for $CITY'; echo 'Press Ctrl+C or type exit to close.'" Enter
 '''
 
 
@@ -554,14 +602,28 @@ def _derive_city_slug(company_name: str) -> Optional[str]:
     # Normalize the company name for comparison (strip accents like á → a)
     name_normalized = unicodedata.normalize('NFD', company_name.lower())
     name_normalized = ''.join(c for c in name_normalized if unicodedata.category(c) != 'Mn')
-    
+
+    # Also prepare a variant with the leading brand word stripped, so
+    # "ExampleCo Site Gamma" → "sao luis" can prefix-match "sao-luis-de-montes-belos"
+    name_words = name_normalized.split()
+    name_variants = [name_normalized]
+    if len(name_words) > 1:
+        name_variants.append(' '.join(name_words[1:]))
+
     for city_slug in cities:
         # Convert slug to readable form: "nova-andradina" -> "nova andradina"
         city_readable = city_slug.replace('-', ' ')
-        if city_readable in name_normalized:
-            logger.info(f"Matched city slug '{city_slug}' from company name '{company_name}'")
-            return city_slug
-    
+        for variant in name_variants:
+            # Direction 1: full city name is contained within the company name
+            if city_readable in variant:
+                logger.info(f"Matched city slug '{city_slug}' from company name '{company_name}'")
+                return city_slug
+            # Direction 2: company location part is a prefix of the city name
+            # e.g. "sao luis" matches "sao luis de montes belos"
+            if len(variant) >= 4 and city_readable.startswith(variant):
+                logger.info(f"Matched city slug '{city_slug}' from company name '{company_name}' (prefix match)")
+                return city_slug
+
     logger.debug(f"No city slug match for company name: {company_name}")
     return None
 
@@ -590,6 +652,110 @@ def add_internal_note(ticket_key: str, note: str) -> bool:
     except Exception as e:
         logger.error(f"Failed to add internal note to {ticket_key}: {e}")
         return False
+
+
+def add_public_comment(ticket_key: str, comment: str) -> bool:
+    """
+    Add a public (customer-visible) comment to a Jira ticket.
+
+    Args:
+        ticket_key: JIRA ticket key (e.g., MSP-819)
+        comment: Text of the public comment
+
+    Returns:
+        True if successful, False otherwise
+    """
+    jira_client = get_jira_client()
+    if not jira_client:
+        return False
+
+    try:
+        jira_client.add_comment(ticket_key, comment)
+        logger.info(f"Added public comment to {ticket_key}: {comment!r}")
+        return True
+    except Exception as e:
+        logger.error(f"Failed to add public comment to {ticket_key}: {e}")
+        return False
+
+
+# How long to wait for the queue-clear helper to confirm DEL before giving up.
+# Upper bound: 60s host prompt + 120s Redis prompt + slack for Phase 2 startup.
+QUEUE_CLEAR_CONFIRM_TIMEOUT = 300
+
+
+def _post_fila_limpa_on_confirmation(
+    helper_log: str,
+    ticket_key: Optional[str] = None,
+    on_del_result: Optional[Callable[[str], None]] = None,
+) -> None:
+    """
+    Watch the queue-clear helper log for a DEL outcome.
+
+    Two side effects:
+      1. Invokes ``on_del_result(<value>)`` exactly once with one of:
+         'key_deleted', 'already_empty', 'unconfirmed', 'phase1_aborted',
+         or 'timeout'. The first three come from ``DEL_RESULT=<value>``
+         lines emitted by the helper; the last two are synthesized when
+         the helper aborts before DEL or the watcher times out.
+      2. Posts 'fila limpa' as a public comment on ``ticket_key`` when
+         the DEL succeeded ('key_deleted' or 'already_empty').
+
+    Runs in a background thread so the Gmail monitor can keep processing.
+    """
+    log_path = Path(helper_log)
+    deadline = time.time() + QUEUE_CLEAR_CONFIRM_TIMEOUT
+    notified = False
+
+    def _notify(result: str) -> None:
+        nonlocal notified
+        if notified or on_del_result is None:
+            notified = True
+            return
+        try:
+            on_del_result(result)
+        except Exception as e:
+            logger.error(f"on_del_result callback failed for {ticket_key}: {e}")
+        notified = True
+
+    while time.time() < deadline:
+        if log_path.exists():
+            try:
+                contents = log_path.read_text()
+            except Exception:
+                contents = ""
+
+            match = re.search(r'DEL_RESULT=(\w+)', contents)
+            if match:
+                result = match.group(1)
+                _notify(result)
+                if ticket_key and result in ('key_deleted', 'already_empty'):
+                    logger.info(
+                        f"Queue DEL confirmed for {ticket_key} ({result}) – "
+                        f"posting 'fila limpa' comment"
+                    )
+                    add_public_comment(ticket_key, "fila limpa")
+                else:
+                    logger.info(
+                        f"Queue DEL result for {ticket_key}: {result} – "
+                        f"skipping public comment"
+                    )
+                return
+
+            if "Aborting Phase 1" in contents:
+                logger.info(
+                    f"Queue clear aborted before DEL for {ticket_key} – "
+                    f"skipping public comment"
+                )
+                _notify('phase1_aborted')
+                return
+
+        time.sleep(5)
+
+    logger.warning(
+        f"Timed out after {QUEUE_CLEAR_CONFIRM_TIMEOUT}s waiting for DEL confirmation "
+        f"on {ticket_key} – no public comment posted"
+    )
+    _notify('timeout')
 
 
 def acknowledge_jira_ticket(ticket_key: str, comment: Optional[str] = None) -> bool:
