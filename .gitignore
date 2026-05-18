@@ -6,3 +6,5 @@ token.json
 credentials.json
 *.log
 alert_tracker.json
+queue_cleared.json
+jbs-cities.json
