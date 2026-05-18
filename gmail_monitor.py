@@ -294,10 +294,10 @@ class GmailMonitor:
                 # Record that this ticket's queue was cleared
                 if ticket_key and queue_launched:
                     log_queue_cleared(ticket_key, city_slug)
-                    add_internal_note(ticket_key, "cleared the queue")
+                    add_internal_note(ticket_key, settings.queue_clear_internal_note)
 
                 # Successful auto-clear: skip opening the browser (terminal is
-                # already open and the internal note + 'fila limpa' comment
+                # already open and the internal note + confirmation comment
                 # cover the Jira side), but still acknowledge the alert so it
                 # doesn't keep paging.
                 if queue_launched:

@@ -23,7 +23,8 @@ Automatically open Jira tickets in your browser when you receive notifications v
 ### 1. Clone/Navigate to the project
 
 ```bash
-cd /path/to/automatio-opener
+git clone <repo-url>
+cd automatio-opener
 ```
 
 ### 2. Create a virtual environment

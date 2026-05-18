@@ -78,5 +78,5 @@ if __name__ == "__main__":
     else:
         print("\n" + "=" * 60)
         print("To test acknowledgement, run:")
-        print("  python test_jira_acknowledgement.py TICKET-123")
+        print("  python test_jira_acknowledgement.py PROJ-123")
         print("=" * 60)

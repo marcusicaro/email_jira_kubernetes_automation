@@ -2,7 +2,7 @@
 # Jira Automation - Gmail Monitor Launcher
 # Double-click this file to start monitoring Gmail for Jira notifications
 
-cd /path/to/automatio-opener
+cd "$(dirname "$(readlink -f "$0")")"
 
 # Activate virtual environment
 source venv/bin/activate

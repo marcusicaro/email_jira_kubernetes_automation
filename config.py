@@ -29,7 +29,22 @@ class Settings(BaseSettings):
     browser_type: str = "default"  # chrome, firefox, or default
     chrome_profile_path: Optional[str] = None  # Path to Chrome profile for automation
     use_browser_automation: bool = True  # Use automation to click acknowledge button
-    
+
+    # Queue-clearing automation (deployment-specific; all optional)
+    queue_terminal_path: Optional[str] = None      # Path to the deploy directory
+    redis_del_command: str = "DEL queue:requests"  # Redis command to clear the queue
+    k8s_pod_label: str = "app=worker"              # kubectl label selector for the pod to restart
+    host_prefix_pattern: str = "host.{site}"       # Template for host prompt (site = city/site slug)
+    site_mappings_file: str = "site-mappings.json" # JSON list of site/city slugs the deployment serves
+    queue_clear_confirm_comment: str = "queue cleared"   # Public Jira comment posted on success
+    queue_clear_internal_note: str = "cleared the queue" # Internal Jira note posted on launch
+
+    # Jira custom field IDs (instance-specific)
+    jira_field_customer_site: Optional[str] = None    # "Customer and Site" field
+    jira_field_org_parent: Optional[str] = None       # "Organisation Parent" field
+    jira_field_org_child: Optional[str] = None        # "Organisation Child" field
+    jira_field_organizations: str = "customfield_10002"  # "Organizations" list (Jira default)
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"
