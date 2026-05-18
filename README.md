@@ -1,323 +1,142 @@
-# Jira Automation - Auto-Open Tickets
+# Alert Autopilot
 
-Automatically open Jira tickets in your browser when you receive notifications via **Gmail** or **webhooks**.
+A Python automation that turns noisy on-call alerts into self-healing incidents. It watches Gmail for Jira / Opsgenie / Datadog alert emails, auto-acknowledges them, and — for known remediation patterns — runs the full fix (Redis `DEL` + Kubernetes pod restart) and posts the result back to the Jira ticket. No human in the loop.
 
-## 🚀 Features
+Built originally to drain stuck queues on a multi-site production deployment, but every customer-specific value is read from `.env`, so the same pipeline adapts to any Jira instance, Redis key, or pod label.
 
-- **Gmail Monitoring**: Continuously monitors your Gmail inbox for Jira notifications and auto-opens tickets
-- **Webhook Listener**: Receives Jira webhooks in real-time and opens tickets immediately
-- **Dual Mode**: Run both services simultaneously or individually
-- **Smart Parsing**: Automatically extracts Jira ticket URLs from emails and webhook payloads
-- **Configurable**: Easy configuration via environment variables
-- **Browser Support**: Works with Chrome, Firefox, or system default browser
+---
 
-## 📋 Prerequisites
+## How it works
 
-- Python 3.8 or higher
-- Gmail account (for Gmail monitoring)
-- Jira instance with webhook capability (for webhook mode)
-- Google Cloud project with Gmail API enabled (for Gmail monitoring)
+```mermaid
+flowchart TD
+    Gmail[Gmail Inbox] -->|poll every N seconds| Monitor[GmailMonitor]
+    Webhook[Jira Webhook] -->|POST /webhook/jira| Server[FastAPI Server]
 
-## 🛠️ Installation
+    Monitor --> IsJira{Is Jira / Ops<br/>notification?}
+    IsJira -->|No| Skip[Skip]
+    IsJira -->|Yes| Dedup{Already in<br/>alert_tracker?}
+    Dedup -->|Yes| Skip
+    Dedup -->|No| QueueAlert{Queue-clear keyword?<br/>clear · limpar · fila · queue}
 
-### 1. Clone/Navigate to the project
+    QueueAlert -->|Yes| FetchCompany[Fetch ticket's<br/>customer/site via Jira API]
+    FetchCompany --> Derive[Derive site slug<br/>from site-mappings.json]
+    Derive --> Spawn[Spawn tmux session<br/>+ gnome-terminal]
+    Spawn --> Phase1[Phase 1: Redis DEL<br/>via deployment CLI]
+    Phase1 --> Phase2[Phase 2: kubectl delete pod<br/>by configured label]
+    Phase2 --> Comment[Post internal note +<br/>public 'queue cleared' comment]
+
+    QueueAlert -->|No| Extract[Extract ticket / alert URL]
+    Extract --> Browser[Open in browser]
+    Browser --> Ack[Acknowledge via Jira REST API<br/>or Selenium for ops alerts]
+
+    Server --> ParseWebhook[Parse webhook payload]
+    ParseWebhook --> Browser
+
+    Comment --> Track[Persist outcome to<br/>alert_tracker.json + queue_cleared.json]
+    Ack --> Track
+```
+
+The whole automation runs in a single Python process. The Redis / Kubernetes side reuses the operator's existing deployment CLI inside a tmux session, so the workflow stays auditable — you can attach to the visible `gnome-terminal` and watch every keystroke.
+
+---
+
+## Features
+
+- **Gmail polling** with OAuth2 (no IMAP / app passwords); incremental — only processes unread mail.
+- **Webhook receiver** (FastAPI) for low-latency Jira push notifications.
+- **Routed handling** — queue-clear alerts go through the remediation pipeline; everything else gets opened + acknowledged.
+- **Two-phase tmux automation**: Redis `DEL` first, then verifies `(integer) 1` vs `(integer) 0` from the response, then kubectl restart. Aborts cleanly if the host prompt or Redis CLI never appears.
+- **Configurable for any deployment** — host prefix, Redis command, pod label, Jira custom field IDs, and confirmation comment text all live in `.env`.
+- **Persistent deduplication** — `alert_tracker.json` records every processed message ID with its acknowledgement status, queue-clear status, and Redis DEL outcome.
+- **Browser fallback for ops alerts** that don't expose a REST API — Selenium clicks the Acknowledge button using the user's logged-in Chrome profile.
+- **Auto-skip closed tickets** — if the ticket is `Resolved` / `Closed` / `Done`, no terminal is opened.
+
+---
+
+## Architecture
+
+| File | Role |
+|---|---|
+| `main.py` | CLI entry point. `--mode gmail`, `--mode webhook`, or both. |
+| `gmail_monitor.py` | Polling loop + per-message routing logic. |
+| `webhook_server.py` | FastAPI app exposing `POST /webhook/jira`. |
+| `utils.py` | Jira client, URL extraction, terminal/tmux automation, helper-script generator, site-slug matcher. |
+| `alert_tracker.py` | Append-only JSON store, keyed by Gmail message ID. |
+| `config.py` | `pydantic-settings` schema loaded from `.env`. |
+| `site-mappings.json` | Deployment-local list of site slugs (gitignored). |
+
+---
+
+## Quick start
 
 ```bash
 git clone <repo-url>
 cd automatio-opener
-```
 
-### 2. Create a virtual environment
-
-```bash
 python3 -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-```
-
-### 3. Install dependencies
-
-```bash
+source venv/bin/activate
 pip install -r requirements.txt
-```
 
-### 4. Configure environment
-
-```bash
 cp .env.example .env
+# edit .env with your Jira credentials + deployment specifics
+
+python main.py --mode gmail
 ```
 
-Edit `.env` and update the following:
+First run will open a browser window for the Gmail OAuth consent screen. A `token.json` is cached locally so subsequent runs are headless.
+
+### Prerequisites
+
+- Python 3.8+
+- A Google Cloud project with the Gmail API enabled (`credentials.json` placed at the repo root)
+- A Jira Cloud API token ([generate one here](https://id.atlassian.com/manage-profile/security/api-tokens))
+- For the queue-clear flow: `tmux`, `gnome-terminal`, and a deployment CLI that exposes a host-selector prompt
+- For browser-based ops-alert acknowledgement: Chrome + ChromeDriver
+
+---
+
+## Configuration
+
+All settings live in `.env`. See `.env.example` for the full reference. Key sections:
 
 ```env
-# Your Jira instance URL
+# Jira API
 JIRA_BASE_URL=https://yourcompany.atlassian.net
+JIRA_USER_EMAIL=you@example.com
+JIRA_API_TOKEN=...
 
-# Email address Jira notifications come from
-JIRA_EMAIL_FROM=jira@yourcompany.atlassian.net
+# Optional: queue-clear automation
+QUEUE_TERMINAL_PATH=/path/to/deploy
+REDIS_DEL_COMMAND=DEL queue:requests
+K8S_POD_LABEL=app=worker
+HOST_PREFIX_PATTERN=host.{site}
+SITE_MAPPINGS_FILE=site-mappings.json
 
-# Webhook server settings
-WEBHOOK_HOST=0.0.0.0
-WEBHOOK_PORT=8000
-
-# Gmail check interval (seconds)
-GMAIL_CHECK_INTERVAL=60
-
-# Browser preference: chrome, firefox, or default
-BROWSER_TYPE=default
+# Optional: Jira custom field IDs for site/org lookup
+JIRA_FIELD_CUSTOMER_SITE=customfield_XXXXX
+JIRA_FIELD_ORG_PARENT=customfield_XXXXX
+JIRA_FIELD_ORG_CHILD=customfield_XXXXX
 ```
 
-## 📧 Gmail Setup
+Leave `QUEUE_TERMINAL_PATH` unset and the queue-clear flow is disabled — the project degrades gracefully to a pure acknowledger.
 
-### Step 1: Enable Gmail API
+---
 
-1. Go to [Google Cloud Console](https://console.cloud.google.com/)
-2. Create a new project or select existing one
-3. Enable the **Gmail API**:
-   - Go to "APIs & Services" → "Library"
-   - Search for "Gmail API"
-   - Click "Enable"
-
-### Step 2: Create OAuth Credentials
-
-1. Go to "APIs & Services" → "Credentials"
-2. Click "Create Credentials" → "OAuth client ID"
-3. Configure OAuth consent screen if prompted:
-   - User Type: External (or Internal for workspace)
-   - Add your email as a test user
-   - Scopes: Just need `.../auth/gmail.readonly`
-4. Application type: **Desktop app**
-5. Download the credentials JSON file
-6. Rename it to `credentials.json` and place it in the project root
-
-### Step 3: First-time Authentication
-
-Run the Gmail monitor for the first time:
+## Run modes
 
 ```bash
-python main.py --mode gmail
+python main.py --mode gmail      # Gmail poller only
+python main.py --mode webhook    # FastAPI webhook server only (port 8000)
+python main.py                   # Both, concurrently
+python main.py --debug           # Verbose logging
 ```
 
-This will:
-1. Open a browser window for Google OAuth
-2. Ask you to grant Gmail read permissions
-3. Create a `token.json` file (stored locally for future use)
-
-## 🪝 Jira Webhook Setup
-
-### Step 1: Expose Local Webhook Endpoint
-
-Since Jira needs to reach your local machine, you need to expose your webhook endpoint. Options:
-
-**Option A: ngrok (Recommended for testing)**
-
-```bash
-# Install ngrok from https://ngrok.com
-ngrok http 8000
-```
-
-Copy the HTTPS URL (e.g., `https://abc123.ngrok.io`)
-
-**Option B: Deploy to a server**
-
-Deploy the webhook server to a cloud server (AWS, DigitalOcean, etc.) with a public IP.
-
-### Step 2: Configure Jira Webhook
-
-1. Go to your Jira instance
-2. Navigate to: **Settings** → **System** → **WebHooks**
-3. Click **Create a WebHook**
-4. Configure:
-   - **Name**: Ticket Opener
-   - **Status**: Enabled
-   - **URL**: `https://your-domain.com/webhook/jira` (or your ngrok URL)
-   - **Events**: Select events you want to monitor:
-     - Issue Created
-     - Issue Updated
-     - Issue Assigned to me
-     - Comment Created
-5. Click **Create**
-
-### Step 3: Test the Webhook
-
-```bash
-# Test with curl
-curl -X POST http://localhost:8000/webhook/test \
-  -H "Content-Type: application/json" \
-  -d '{"test": "data"}'
-```
-
-## 🎯 Usage
-
-### Run Both Services (Recommended)
-
-```bash
-python main.py
-```
-
-This runs:
-- Webhook server at `http://0.0.0.0:8000`
-- Gmail monitor checking every 60 seconds
-
-### Run Webhook Only
-
-```bash
-python main.py --mode webhook
-```
-
-### Run Gmail Monitor Only
-
-```bash
-python main.py --mode gmail
-```
-
-### Custom Configuration
-
-```bash
-# Custom port
-python main.py --webhook-port 9000
-
-# Custom Gmail check interval (30 seconds)
-python main.py --gmail-interval 30
-
-# Enable debug logging
-python main.py --debug
-```
-
-## 📡 API Endpoints
-
-When running the webhook server:
-
-- **GET** `/` - Health check and service info
-- **GET** `/health` - Health status
-- **POST** `/webhook/jira` - Main Jira webhook endpoint
-- **POST** `/webhook/test` - Test endpoint for verification
-
-## 🔍 How It Works
-
-### Gmail Mode
-
-1. Polls Gmail API every 60 seconds (configurable)
-2. Searches for unread emails from Jira
-3. Parses email content for Jira ticket URLs or keys
-4. Opens ticket in browser
-5. Marks message as processed (won't open again)
-
-### Webhook Mode
-
-1. Listens for HTTP POST requests from Jira
-2. Parses webhook payload for issue information
-3. Extracts ticket key (e.g., PROJ-123)
-4. Constructs and opens ticket URL in browser
-
-## 🎨 Customization
-
-### Change Browser
-
-In `.env`:
-
-```env
-# Use Chrome
-BROWSER_TYPE=chrome
-
-# Use Firefox
-BROWSER_TYPE=firefox
-
-# Use system default
-BROWSER_TYPE=default
-```
-
-### Filter Specific Events
-
-Edit `webhook_server.py` to filter specific webhook events:
-
-```python
-# Only open tickets for certain events
-if webhook_event in ['jira:issue_created', 'jira:issue_assigned']:
-    # Open ticket
-```
-
-### Custom Email Filters
-
-Edit `gmail_monitor.py` to customize the email search query:
-
-```python
-# Only check emails with specific label
-query = "is:unread from:jira@company.com label:important"
-```
-
-## 🐛 Troubleshooting
-
-### Gmail Issues
-
-**"Failed to authenticate"**
-- Ensure `credentials.json` is in the project root
-- Check that Gmail API is enabled in Google Cloud Console
-- Delete `token.json` and re-authenticate
-
-**"No messages found"**
-- Verify `JIRA_EMAIL_FROM` matches your Jira notification sender
-- Check Gmail for unread Jira emails manually
-- Try broader search in `gmail_monitor.py`
-
-### Webhook Issues
-
-**"Webhook not receiving requests"**
-- Ensure webhook server is running
-- Check ngrok or server is accessible from internet
-- Verify Jira webhook URL is correct
-- Check Jira webhook logs for delivery status
-
-**"Failed to open browser"**
-- Check `BROWSER_TYPE` setting
-- Ensure browser is installed
-- Try `BROWSER_TYPE=default`
-
-### General Issues
-
-**"Module not found"**
-```bash
-pip install -r requirements.txt
-```
-
-**Check logs**
-```bash
-python main.py --debug
-```
-
-## 🔐 Security Notes
-
-- `token.json` contains OAuth tokens - keep it private
-- `credentials.json` contains OAuth client secrets - keep it private  
-- Add both to `.gitignore` (already configured)
-- Use HTTPS for webhook endpoint in production
-- Consider validating Jira webhook signatures in production
-
-## 📚 Project Structure
-
-```
-automatio-opener/
-├── main.py              # Main entry point
-├── webhook_server.py    # FastAPI webhook server
-├── gmail_monitor.py     # Gmail monitoring service
-├── utils.py            # Shared utilities
-├── config.py           # Configuration management
-├── requirements.txt    # Python dependencies
-├── .env.example        # Example environment variables
-├── .env               # Your environment variables (create this)
-├── credentials.json   # Google OAuth credentials (download from GCP)
-├── token.json         # Generated after first OAuth (auto-created)
-└── README.md          # This file
-```
-
-## 🚀 Running as a Service (Optional)
-
-### systemd Service (Linux)
-
-Create `/etc/systemd/system/jira-automation.service`:
+To run as a systemd service:
 
 ```ini
 [Unit]
-Description=Jira Ticket Auto-Opener
+Description=Alert Autopilot
 After=network.target
 
 [Service]
@@ -331,29 +150,22 @@ Restart=always
 WantedBy=multi-user.target
 ```
 
-Enable and start:
+---
 
-```bash
-sudo systemctl enable jira-automation
-sudo systemctl start jira-automation
-sudo systemctl status jira-automation
-```
+## Tech stack
 
-## 📝 License
-
-MIT License - Feel free to modify and use as needed!
-
-## 🤝 Contributing
-
-Suggestions and improvements welcome!
-
-## 📞 Support
-
-For issues or questions:
-1. Check the troubleshooting section
-2. Review logs with `--debug` flag
-3. Check Gmail API and Jira webhook documentation
+Python · FastAPI · pydantic-settings · Gmail API (OAuth2) · Jira REST API · Selenium · tmux · Kubernetes (`kubectl`) · Redis
 
 ---
 
-**Happy automating! 🎉**
+## Notes for reviewers
+
+This was built to run unattended on a single workstation — there's no scheduler, no queue, no DB. The "persistent state" is two JSON files written atomically. That was a deliberate choice for a single-operator tool; for multi-tenant or horizontal scaling you'd want Redis-backed deduplication and a real job runner.
+
+The tmux + gnome-terminal approach is unusual — it exists because the deployment CLI used here requires an interactive host-selector prompt with autocomplete, which is awkward to script via SSH or `expect`. Driving it via `tmux send-keys` + `tmux capture-pane` turned out to be the most reliable approach, and has the nice side effect of letting the operator watch the automation live.
+
+---
+
+## License
+
+MIT.
